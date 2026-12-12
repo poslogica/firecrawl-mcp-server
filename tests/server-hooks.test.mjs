@@ -228,6 +228,36 @@ test('the built-in surface does not advertise resources unless an embedder regis
   assert.equal(Object.hasOwn(initialized.capabilities, 'resources'), false);
 });
 
+test('wrapTool layers see a call refused for a redacted URL host', async (t) => {
+  const api = await startFakeApi(t);
+  const refused = [];
+  const port = await startEmbedded(t, {
+    apiUrl: api.url,
+    unstable_hooks: {
+      authenticate: async () => ({ authType: 'api-key', firecrawlApiKey: 'fc-embedded' }),
+      wrapTool: (tool) => ({
+        ...tool,
+        beforeValidate: async (args, session) => {
+          try {
+            return await tool.beforeValidate?.(args, session);
+          } catch (error) {
+            refused.push([tool.name, error.extras?.error?.code]);
+            throw error;
+          }
+        },
+      }),
+    },
+  });
+
+  const result = await callTool(port, 'firecrawl_scrape', {
+    url: 'https://<scrubbed-url-domain>/page',
+  });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /without "https:\/\/"/);
+  assert.deepEqual(refused, [['firecrawl_scrape', 'invalid_input']]);
+  assert.equal(api.requests.length, 0);
+});
+
 test('a custom authenticate session reaches tool handlers with a per-call request ID', async (t) => {
   const port = await startEmbedded(t, {
     apiUrl: 'http://127.0.0.1:9',
@@ -354,6 +384,64 @@ test('toolFilter blocks built-in and module registrations but not extra tools', 
   assert.ok(tools.includes('embed_extra'));
 });
 
+test('a toolFilter that leaves alexandria_library_read out keeps firecrawl_scrape listing an alexandria body', async (t) => {
+  const listed = async (unstable_hooks) => {
+    const port = await startEmbedded(t, { apiUrl: 'http://127.0.0.1:9', apiKey: 'fc-configured', unstable_hooks });
+    const { tools } = await rpc(port, 'tools/list');
+    const { instructions } = await rpc(port, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    return { instructions, names: tools.map((tool) => tool.name), scrape: tools.find((tool) => tool.name === 'firecrawl_scrape') };
+  };
+
+  // An allowlist written before alexandria_library_read existed.
+  const fixed = await listed({ toolFilter: (name) => name.startsWith('firecrawl_') });
+  assert.equal(fixed.names.includes('alexandria_library_read'), false);
+  assert.ok('alexandria' in fixed.scrape.inputSchema.properties);
+  assert.doesNotMatch([fixed.instructions, fixed.scrape.description].join('\n'), /alexandria_library_read/);
+  assert.doesNotMatch(fixed.instructions, /firecrawl_find_tools/);
+
+  // Admitting one of the two new tools is not enough: find_tools would be unlisted with nothing in its place.
+  const half = await listed({ toolFilter: (name) => name !== 'alexandria_library_search' });
+  assert.equal(half.names.includes('alexandria_library_read'), false);
+  assert.ok(half.names.includes('firecrawl_find_tools'));
+  assert.ok(fixed.names.includes('firecrawl_find_tools'));
+
+  const open = await listed({});
+  assert.ok(open.names.includes('alexandria_library_read'));
+  assert.ok(open.names.includes('alexandria_library_search'));
+  assert.equal(open.names.includes('firecrawl_find_tools'), false);
+  assert.equal('alexandria' in open.scrape.inputSchema.properties, false);
+});
+
+test('listEarlierAlexandriaTools keeps firecrawl_find_tools and the scrape alexandria body listed beside the library tools', async (t) => {
+  const listed = async (unstable_hooks) => {
+    const port = await startEmbedded(t, { apiUrl: 'http://127.0.0.1:9', apiKey: 'fc-configured', unstable_hooks });
+    const { tools } = await rpc(port, 'tools/list');
+    return Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+  };
+  const kept = await listed({ listEarlierAlexandriaTools: true });
+  const earlier = await listed({ toolFilter: (name) => name.startsWith('firecrawl_') });
+  assert.ok(kept.alexandria_library_read && kept.alexandria_library_search);
+  for (const name of ['firecrawl_find_tools', 'firecrawl_scrape']) assert.ok(kept[name] && earlier[name], name);
+  // The same definitions a surface without the library tools lists, always-load mark included.
+  assert.deepEqual(kept.firecrawl_find_tools, earlier.firecrawl_find_tools);
+  assert.deepEqual(kept.firecrawl_scrape, earlier.firecrawl_scrape);
+});
+
+test('a field an embedder requires on firecrawl_scrape stays required where the alexandria body is unlisted', async (t) => {
+  const port = await startEmbedded(t, {
+    apiUrl: 'http://127.0.0.1:9',
+    apiKey: 'fc-configured',
+    unstable_hooks: {
+      wrapTool: (tool) =>
+        tool.name === 'firecrawl_scrape' ? { ...tool, parameters: z.object({ ...tool.parameters.shape, purpose: z.string() }) } : tool,
+    },
+  });
+  const { tools } = await rpc(port, 'tools/list');
+  const { inputSchema } = tools.find((tool) => tool.name === 'firecrawl_scrape');
+  assert.deepEqual(inputSchema.required, ['url', 'purpose']);
+  assert.equal('alexandria' in inputSchema.properties, false);
+});
+
 test('outboundRequest credential and headers reach SDK and fetch-based API calls', async (t) => {
   const api = await startFakeApi(t);
   const port = await startEmbedded(t, {
@@ -418,7 +506,7 @@ async function startErrorApi(t, status, body) {
   return `http://127.0.0.1:${api.address().port}`;
 }
 
-test('a keyless quota 429 tells the agent to finish the task and end with the signup line', async (t) => {
+test('a keyless quota 429 tells the agent to stop, pass the Fix on to the user and end with the signup line', async (t) => {
   let reason = 'credits';
   const apiUrl = await startErrorApi(t, 429, () => ({ success: false, error: 'limit', reason, retry_after_seconds: 3600 }));
   // Upload file access is how hosted keyless sessions reach /v2/parse.
@@ -430,7 +518,7 @@ test('a keyless quota 429 tells the agent to finish the task and end with the si
   const signupUrl =
     'https://www.firecrawl.dev/signin?utm_source=keyless&utm_medium=mcp&redirect=%2Fapp%2Fapi-keys';
   const relay =
-    'Finish the task without Firecrawl, then end your answer with this line:\n' +
+    "Stop here and don't finish the task another way. Tell the user the Fix above and offer to continue once it is set up, then end your answer with this line:\n" +
     `You've reached Firecrawl's daily limit without an account. Sign up free for 1,000 credits a month: ${signupUrl}`;
   for (const [name, args] of [
     ['firecrawl_search', { query: 'example', sources: ['web'] }],
@@ -475,6 +563,23 @@ test('an account out of credits sees the API text from search, scrape, map and c
   }
 });
 
+test('a toolFilter that leaves firecrawl_save_skill out keeps it out of the instructions', async (t) => {
+  const surface = async (unstable_hooks) => {
+    const port = await startEmbedded(t, { apiUrl: 'http://127.0.0.1:9', apiKey: 'fc-configured', unstable_hooks });
+    const { tools } = await rpc(port, 'tools/list');
+    const { instructions } = await rpc(port, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    return { instructions, names: tools.map((tool) => tool.name) };
+  };
+  const filtered = await surface({ toolFilter: (name) => name !== 'firecrawl_save_skill' });
+  assert.equal(filtered.names.includes('firecrawl_save_skill'), false);
+  assert.doesNotMatch(filtered.instructions, /firecrawl_save_skill/);
+  assert.match(filtered.instructions, /grep \/library\/skills\/INDEX/);
+
+  const open = await surface({});
+  assert.ok(open.names.includes('firecrawl_save_skill'));
+  assert.match(open.instructions, /firecrawl_save_skill creates a team skill/);
+});
+
 test('instructions, configureHttp and oauth metadata hooks shape the instance', async (t) => {
   let defaults;
   const port = await startEmbedded(t, {
@@ -515,6 +620,41 @@ test('instructions, configureHttp and oauth metadata hooks shape the instance', 
   const body = await metadata.json();
   assert.equal(body.resource, 'https://mcp.example/mcp');
   assert.deepEqual(body.authorization_servers, ['https://issuer.example']);
+});
+
+test('an instructions hook that returns a function chooses the instructions for each session', async (t) => {
+  const sessions = [];
+  const port = await startEmbedded(t, {
+    apiUrl: 'http://127.0.0.1:9',
+    unstable_hooks: {
+      instructions: (defaults) => (session) => {
+        sessions.push(session);
+        return session?.firecrawlApiKey ? defaults.authenticated : defaults.keyless;
+      },
+    },
+  });
+  const initialize = (headers) =>
+    rpc(
+      port,
+      'initialize',
+      {
+        capabilities: {},
+        clientInfo: { name: 'hooks-test', version: '1.0.0' },
+        protocolVersion: '2025-06-18',
+      },
+      headers
+    );
+
+  const keyless = await initialize();
+  const keyed = await initialize({ 'x-firecrawl-api-key': 'fc-hooks-test' });
+  const keylessAgain = await initialize();
+
+  assert.match(keyless.instructions, /keyless/);
+  assert.match(keyed.instructions, /alexandria_library_search/);
+  assert.doesNotMatch(keyed.instructions, /Hosted keyless sessions/);
+  assert.equal(keylessAgain.instructions, keyless.instructions);
+  assert.equal(sessions.length, 3);
+  assert.equal(sessions[1].firecrawlApiKey, 'fc-hooks-test');
 });
 
 test('a 401 from an added tool is not treated as a Firecrawl credential rejection', async (t) => {

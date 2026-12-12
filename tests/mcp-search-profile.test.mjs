@@ -29,9 +29,15 @@ const SEARCH_TOOLS = [
   'firecrawl_research_inspect_paper',
   'firecrawl_research_related_papers',
   'firecrawl_research_read_paper',
-  // Alexandria: catalogue lookup and provider execution.
-  'firecrawl_find_tools',
   'firecrawl_scrape',
+  // Alexandria library: explore the library and run capabilities.
+  'alexandria_library_search',
+  'alexandria_library_read',
+  // Alexandria people and company search and enrichment.
+  'people_company_search',
+  'people_company_enrich',
+  // Job postings over Alexandria's jobs route.
+  'jobs_search',
 ];
 
 // A representative sample of the full-surface tools that must NOT leak here.
@@ -47,6 +53,8 @@ const EXCLUDED_TOOLS = [
   'firecrawl_search_feedback',
   'firecrawl_feedback',
   'firecrawl_research_search_github',
+  'firecrawl_research_lookup_protein',
+  'shopping_search',
 ];
 
 const SEARCH_ENDPOINT = '/v2/mcp-search';
@@ -192,17 +200,36 @@ async function startFakeBackend(options = {}) {
     }
 
     if (req.method === 'GET' && req.url?.startsWith('/v2/search/gov')) {
+      if (
+        options.govRefusesSources &&
+        new URL(req.url, 'http://localhost').searchParams.has('sources')
+      ) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: 'Bad Request',
+            details: [{ code: 'unrecognized_keys', keys: ['sources'] }],
+          })
+        );
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
           success: true,
           data: {
-            web: [
+            [options.govGroup ?? 'gov']: [
               {
                 description: 'The matched snippet.',
                 position: 1,
                 title: '21 CFR Part 101 -- Food Labeling',
                 url: 'https://www.ecfr.gov/current/title-21/part-101',
+                jurisdiction: 'us',
+                cites: ['us:usc:21:343'],
+                citedAs: ['us:cfr:21:101'],
+                lang: 'en',
+                updatedAt: 1700000000000,
               },
             ],
           },
@@ -415,10 +442,6 @@ test('search surface lists exactly the nine contracted tools', async (t) => {
     const tool = tools.find((item) => item.name === name);
     assert.equal(tool?._meta?.['anthropic/alwaysLoad'], true, name);
   }
-  assert.equal(
-    tools.find((tool) => tool.name === 'firecrawl_find_tools')?._meta?.['anthropic/alwaysLoad'],
-    undefined
-  );
   assert.match(
     search.description,
     /categories: \["developer"\].*data\.web.*category.*developer/is
@@ -430,9 +453,10 @@ test('search surface lists exactly the nine contracted tools', async (t) => {
   assert.doesNotMatch(search.description, /data\.developer/i);
   assert.doesNotMatch(search.description, /not the page/i);
   assert.doesNotMatch(search.description, /scrapeOptions/);
-  assert.match(search.description, /firecrawl_scrape with an alexandria body/);
-  assert.match(search.description, /firecrawl_find_tools/);
-  assert.match(search.description, /ranked results with query-relevant highlights\./i);
+  assert.match(search.description, /alexandria_library_read runs a selected capability/);
+  assert.match(search.description, /alexandria_library_search explores the whole library/);
+  assert.doesNotMatch(search.description, /firecrawl_find_tools|alexandria body/);
+  assert.match(search.description, /ranked results with query-relevant highlights[.;]/i);
   assert.match(
     search.inputSchema.properties.highlights.description,
     /highlights appear in web `description` and news `snippet`; otherwise, original snippets are returned/i
@@ -801,6 +825,43 @@ test('search firecrawl_developer_search queries the developer index and returns 
   assert.equal(skillsQuery.get('query'), 'retry loop backoff');
 });
 
+test('search firecrawl_gov_search reads web results from an API without sources', async (t) => {
+  const backend = await startFakeBackend({
+    govGroup: 'web',
+    govRefusesSources: true,
+  });
+  t.after(() => backend.close());
+  const { searchPort } = await startHostedServer(t, {
+    FIRECRAWL_API_URL: backend.url,
+  });
+
+  const res = await jsonRpc(searchPort, SEARCH_ENDPOINT, {
+    id: 45,
+    method: 'tools/call',
+    params: {
+      arguments: { query: 'food labeling requirements', k: 1 },
+      name: 'firecrawl_gov_search',
+    },
+    headers: { 'x-api-key': 'fc-search-key' },
+  });
+  assert.equal(res.status, 200);
+  const message = parseSseJson(await res.text());
+  assert.notEqual(message.result?.isError, true, JSON.stringify(message));
+  assert.deepEqual(
+    message.result.structuredContent.results.map((result) => result.url),
+    ['https://www.ecfr.gov/current/title-21/part-101']
+  );
+  const govCalls = backend.requests.filter((request) =>
+    request.url?.startsWith('/v2/search/gov')
+  );
+  assert.deepEqual(
+    govCalls.map((request) =>
+      new URL(request.url, 'http://localhost').searchParams.get('sources')
+    ),
+    ['gov', null]
+  );
+});
+
 test('search firecrawl_gov_search queries the Government Index', async (t) => {
   const backend = await startFakeBackend();
   t.after(() => backend.close());
@@ -828,12 +889,25 @@ test('search firecrawl_gov_search queries the Government Index', async (t) => {
   const query = new URL(calls[0].url, 'http://localhost').searchParams;
   assert.equal(query.get('query'), 'food labeling requirements');
   assert.equal(query.get('k'), '1');
+  assert.deepEqual(query.getAll('sources'), ['gov']);
 
   assert.equal(
     message.result.content[0].text,
     '## 1. 21 CFR Part 101 -- Food Labeling\nhttps://www.ecfr.gov/current/title-21/part-101\nThe matched snippet.'
   );
-  assert.equal(message.result.structuredContent.results.length, 1);
+  assert.deepEqual(message.result.structuredContent.results, [
+    {
+      description: 'The matched snippet.',
+      position: 1,
+      title: '21 CFR Part 101 -- Food Labeling',
+      url: 'https://www.ecfr.gov/current/title-21/part-101',
+      jurisdiction: 'us',
+      cites: ['us:usc:21:343'],
+      citedAs: ['us:cfr:21:101'],
+      lang: 'en',
+      updatedAt: 1700000000000,
+    },
+  ]);
   assert.equal(backend.requests.some((request) => request.url === '/v2/search'), false);
 });
 
@@ -1195,7 +1269,7 @@ test('primary search profile agent language satisfies metadata policy gates', as
   const initialize = await initializeProfile(port, SEARCH_ENDPOINT, headers);
   const tools = await listToolDefinitions(port, SEARCH_ENDPOINT, headers);
 
-  assertAlexandriaMetadata(tools, initialize.instructions, { hosted: true });
+  assertAlexandriaMetadata(tools, initialize.instructions, { hosted: true, tools: 'dedicated' });
   assertAgentMetadataPolicy(
     [initialize.instructions, ...tools.map((tool) => tool.description ?? '')],
     assert
@@ -1243,7 +1317,7 @@ test('account (mcp-oauth) full-surface instructions satisfy the same metadata po
     assert.equal(tool?._meta?.['anthropic/alwaysLoad'], true, name);
   }
 
-  assertAlexandriaMetadata(tools, initialize.instructions, { hosted: true });
+  assertAlexandriaMetadata(tools, initialize.instructions, { hosted: true, tools: 'dedicated' });
   assertAgentMetadataPolicy(
     [initialize.instructions, ...tools.map((tool) => tool.description ?? '')],
     assert
@@ -1378,7 +1452,7 @@ test('search-only surface rejects catalogue browsing and preserves semantic plus
   const searchTool = listing.result.tools.find(tool => tool.name === 'firecrawl_search');
   assert.ok(searchTool, 'firecrawl_search must be listed');
   assert.doesNotMatch(searchTool.description, /cannot execute tools|full MCP surface/);
-  assert.match(searchTool.description, /firecrawl_scrape with an alexandria body/);
+  assert.match(searchTool.description, /alexandria_library_read runs a selected capability/);
 
   const call = arguments_ => jsonRpc(searchPort, SEARCH_ENDPOINT, {id:77,method:'tools/call', params:{name:'firecrawl_search',arguments:arguments_},headers:{'x-api-key':'fc-search-key'}});
   const invalid = parseSseJson(await (await call({query:'podcast episodes',sources:[{type:'alexandria',mode:'browse'}]})).text());
@@ -1409,31 +1483,42 @@ test('ordinary search profile enables semantic and domain tools by default', asy
   assert.equal(sent.domainTools, true);
 });
 
-test('search surface registers the two Alexandria tools with surface-scoped copy', async (t) => {
+test('search surface lists the Alexandria library tools and points every description at them', async (t) => {
   const { searchPort } = await startHostedServer(t);
   const headers = { 'x-api-key': 'fc-test' };
   const initialize = await initializeProfile(searchPort, SEARCH_ENDPOINT, headers);
   const tools = await listToolDefinitions(searchPort, SEARCH_ENDPOINT, headers);
-  assertAlexandriaMetadata(tools, initialize.instructions, { hosted: true });
+  assertAlexandriaMetadata(tools, initialize.instructions, { hosted: true, tools: 'dedicated' });
+  assert.doesNotMatch(JSON.stringify({ instructions: initialize.instructions, tools }), /find_tools|find-tools|findTools|Find Tools/);
   // Claude Code truncates tool descriptions at CLAUDE_CODE_TEXT_CAP characters.
   for (const tool of tools) {
     assert.ok((tool.description ?? '').length <= CLAUDE_CODE_TEXT_CAP, `${tool.name} description is ${(tool.description ?? '').length} chars`);
   }
   const scrape = tools.find((tool) => tool.name === 'firecrawl_scrape');
-  const findTools = tools.find((tool) => tool.name === 'firecrawl_find_tools');
   assert.ok(scrape);
-  assert.ok(findTools);
   // Descriptions on this surface name only tools it registers.
-  for (const tool of [scrape, findTools]) {
-    assert.doesNotMatch(
-      tool.description,
-      /firecrawl_(?:crawl|map|interact|monitor|agent|feedback|parse)/,
-      tool.name
-    );
-    assert.doesNotMatch(tool.description, /scrapeId/, tool.name);
-  }
-  assert.ok(scrape.inputSchema.properties.alexandria, 'alexandria body is accepted');
+  assert.doesNotMatch(scrape.description, /firecrawl_(?:crawl|map|interact|monitor|agent|feedback|parse)/);
+  assert.doesNotMatch(scrape.description, /scrapeId/);
+  assert.match(scrape.description, /alexandria_library_search/);
   assert.ok(scrape.inputSchema.properties.url, 'url mode is accepted');
+});
+
+test('search surface still answers firecrawl_find_tools for clients that cached it', async (t) => {
+  const backend = await startFakeBackend();
+  t.after(() => backend.close());
+  const { searchPort } = await startHostedServer(t, { FIRECRAWL_API_URL: backend.url });
+  const res = await jsonRpc(searchPort, SEARCH_ENDPOINT, {
+    id: 78,
+    method: 'tools/call',
+    params: { name: 'firecrawl_find_tools', arguments: { providers: ['fred'] } },
+    headers: { 'x-api-key': 'fc-search-key' },
+  });
+  const message = parseSseJson(await res.text());
+  assert.equal(message.error, undefined, JSON.stringify(message));
+  assert.notEqual(message.result?.isError, true, JSON.stringify(message));
+  const forwarded = backend.requests.find((request) => JSON.stringify(request.body ?? '').includes('find-tools'));
+  assert.ok(forwarded, JSON.stringify(backend.requests.map((request) => request.url)));
+  assert.match(JSON.stringify(forwarded.body), /"providers":\["fred"\]/);
 });
 
 test('search surface executes an Alexandria capability through firecrawl_scrape without a feedback pointer', async (t) => {

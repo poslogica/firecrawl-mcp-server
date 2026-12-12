@@ -1,7 +1,7 @@
 {
   "name": "firecrawl-mcp",
-  "version": "3.36.0",
-  "description": "Firecrawl MCP server, the context API for AI agents: search, scrape, parse, crawl, map, and interact with the web, run Agent and Monitor jobs, and search scientific papers (PubMed, bioRxiv, medRxiv, arXiv). Works with Firecrawl cloud or a self-hosted instance.",
+  "version": "3.43.1",
+  "description": "Firecrawl MCP server. Search, scrape and interact with the web, plus Firecrawl Alexandria, our library of everything else. Works with Firecrawl Cloud or a self-hosted instance.",
   "type": "module",
   "mcpName": "io.github.firecrawl/firecrawl-mcp-server",
   "bin": {
@@ -35,11 +35,11 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/server": "2.3.1",
-    "firecrawl": "4.50.0",
-    "hono": "^4.12.27",
+    "@modelcontextprotocol/server": "2.4.0",
+    "firecrawl": "4.51.0",
+    "hono": "^4.13.16",
     "xsschema": "^0.4.4",
-    "zod": "^4.2.1"
+    "zod": "~4.2.1"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -47,6 +47,10 @@
   "keywords": [
     "mcp",
     "firecrawl",
+    "ai-agents",
+    "knowledge-infrastructure",
+    "alexandria",
+    "data-providers",
     "web-search",
     "web-data",
     "web-interaction",
@@ -67,7 +71,7 @@
   },
   "homepage": "https://github.com/firecrawl/firecrawl-mcp-server#readme",
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.3.1",
+    "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@types/node": "^24.3.1",
     "@typescript-eslint/eslint-plugin": "8.48.1",

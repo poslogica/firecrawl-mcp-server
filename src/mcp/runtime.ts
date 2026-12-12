@@ -56,6 +56,21 @@ function closeObjects(schema: JsonObject): JsonObject {
   };
 }
 
+/**
+ * An open map's `additionalProperties: {}` is listed as `true`. Both accept any value, but some clients read the
+ * empty object as false (it is falsy in Python) and then refuse every key, such as each key of an extraction schema.
+ */
+function openMaps(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(openMaps);
+  if (typeof value !== 'object' || value === null) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [
+      key,
+      key === 'additionalProperties' && JSON.stringify(child) === '{}' ? true : openMaps(child),
+    ])
+  );
+}
+
 export class UserError extends Error {
   extras?: Record<string, unknown>;
 
@@ -140,7 +155,11 @@ export type ModernRequest = {
 export const TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
 
 export type ToolExecuteContext<Auth> = {
-  client: { version?: { name?: string; version?: string } };
+  /**
+   * `version` is the client's `clientInfo`; `perRequest` is set when it
+   * came from a 2026-07-28 call's own `_meta` rather than an initialize.
+   */
+  client: { version?: { name?: string; version?: string }; perRequest?: boolean };
   /** The 2026-07-28 request details; absent on 2025-era calls. */
   mcp?: ModernRequest;
   /**
@@ -168,6 +187,7 @@ export interface Tool<Auth> {
   description?: string;
   icons?: ToolIcon[];
   parameters?: StandardSchemaV1;
+  transformInputSchema?: (schema: JsonObject) => JsonObject;
   outputSchema?: StandardSchemaV1;
   annotations?: { title?: string; [key: string]: unknown };
   _meta?: Record<string, unknown>;
@@ -229,6 +249,8 @@ export interface McpExtension<Auth> {
   id: string;
   /** Settings advertised with the identifier. */
   settings?: Record<string, unknown>;
+  /** Whether instances for this session get the extension; unset, every one does. */
+  enabled?(session: Auth | undefined): boolean;
   /**
    * Output schemas by tool name, advertised and enforced in place of the
    * tool's own on the instances the extension is set up on.
@@ -236,6 +258,17 @@ export interface McpExtension<Auth> {
   outputSchemas?(): Record<string, StandardSchemaV1>;
   /** Registers the extension's own methods on a server instance. */
   register?(server: Server, session: Auth | undefined): void;
+  /**
+   * The extension's methods whose `Mcp-Name` header mirrors a `params`
+   * field, by method. Streamable HTTP rejects a mismatch with 400 HeaderMismatch.
+   */
+  nameHeaders?: Record<string, string>;
+  /**
+   * Answers `resources/read` for a URI the extension serves, ahead of the
+   * registered resources; undefined passes the read on. Instances it is set
+   * up on declare the `resources` capability.
+   */
+  readResource?(uri: string, session: Auth | undefined): Promise<ResourceResult[] | undefined>;
   /**
    * Answers a `tools/call` whose arguments passed validation. `run` runs the
    * tool with the given context additions and returns its result; undefined
@@ -254,7 +287,8 @@ export interface McpExtension<Auth> {
 export interface RuntimeOptions<Auth> {
   name: string;
   version: string;
-  instructions?: string;
+  /** Server instructions, or a function choosing them for each session. */
+  instructions?: string | ((session: Auth | undefined) => string | undefined);
   logger: Logger;
   authenticate?: (request: AuthenticateRequest) => Promise<Auth>;
   oauth?: { protectedResource: ProtectedResource };
@@ -286,7 +320,7 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Credentials': 'true',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-Id',
+    'Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-Id',
   'Access-Control-Expose-Headers': 'Mcp-Session-Id',
 };
 
@@ -358,6 +392,37 @@ function urlHost(host: string): string {
 
 function jsonRpcError(code: number, message: string, id: unknown = null): string {
   return JSON.stringify({ error: { code, message }, id, jsonrpc: '2.0' });
+}
+
+const BASE64_SENTINEL = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/;
+
+/**
+ * Why an extension method's `Mcp-Name` header fails to mirror its body, or
+ * undefined when it does or the method declares no header.
+ */
+function nameHeaderMismatch<Auth>(
+  extensions: readonly McpExtension<Auth>[],
+  body: unknown,
+  header: string | string[] | undefined
+): string | undefined {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return undefined;
+  const { method, params } = body as { method?: unknown; params?: unknown };
+  if (typeof method !== 'string' || !('id' in body)) return undefined;
+  const field = extensions.find((extension) => extension.nameHeaders && Object.hasOwn(extension.nameHeaders, method))
+    ?.nameHeaders?.[method];
+  if (field === undefined) return undefined;
+  const value = typeof params === 'object' && params !== null ? (params as Record<string, unknown>)[field] : undefined;
+  if (typeof value !== 'string') {
+    return typeof header === 'string' ? `the Mcp-Name header is sent but params.${field} is not a string` : undefined;
+  }
+  if (typeof header !== 'string') return `the Mcp-Name header is required for ${method}`;
+  const sentinel = BASE64_SENTINEL.exec(header);
+  const bytes = sentinel ? Buffer.from(sentinel[1], 'base64') : undefined;
+  if (sentinel && bytes?.toString('base64') !== sentinel[1]) return 'the Mcp-Name header carries an invalid Base64 sentinel value';
+  const decoded = bytes ? bytes.toString('utf8') : header;
+  return decoded === value
+    ? undefined
+    : `the Mcp-Name header carries ${JSON.stringify(decoded)} but params.${field} is ${JSON.stringify(value)}`;
 }
 
 export function formatIssues(issues: ReadonlyArray<StandardSchemaV1.Issue>): string {
@@ -489,6 +554,9 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
   #stdio: { close(): Promise<void> } | undefined;
 
   constructor(options: RuntimeOptions<Auth>) {
+    const ids = (options.extensions ?? []).map((extension) => extension.id);
+    const repeated = ids.find((id, index) => ids.indexOf(id) !== index);
+    if (repeated) throw new Error(`Extension '${repeated}' is registered more than once.`);
     this.#options = options;
   }
 
@@ -511,14 +579,17 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
    */
   createServer(session: Auth | undefined, sessionId?: string, modern = false): Server {
     const options = this.#options;
-    const extensions = modern ? (options.extensions ?? []) : [];
+    const extensions = modern
+      ? (options.extensions ?? []).filter((extension) => extension.enabled?.(session) ?? true)
+      : [];
     const resources = this.#resources;
+    const extensionResources = extensions.some((extension) => extension.readResource);
     const server = new Server(
       { name: options.name, version: options.version },
       {
         capabilities: {
           ...(this.#tools.length ? { tools: {} } : {}),
-          ...(resources.length ? { resources: {} } : {}),
+          ...(resources.length || extensionResources ? { resources: {} } : {}),
           logging: {},
           completions: {},
           ...(extensions.length
@@ -529,7 +600,10 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
               }
             : {}),
         },
-        instructions: options.instructions,
+        instructions:
+          typeof options.instructions === 'function'
+            ? options.instructions(session)
+            : options.instructions,
       }
     );
     server.onerror = (error) => {
@@ -548,7 +622,7 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
       );
     });
     if (this.#tools.length) this.#setUpTools(server, session, sessionId, extensions);
-    if (resources.length) this.#setUpResources(server, session);
+    if (resources.length || extensionResources) this.#setUpResources(server, session, extensions);
     for (const extension of extensions) extension.register?.(server, session);
     return server;
   }
@@ -581,9 +655,11 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
           annotations: tool.annotations,
           ...(tool.annotations?.title && { title: tool.annotations.title }),
           ...(tool.icons && { icons: tool.icons }),
-          description: tool.description,
+          description: tool.description?.trim(),
           inputSchema: tool.parameters
-            ? closeObjects((await toJsonSchema(tool.parameters as never)) as JsonObject)
+            ? openMaps(closeObjects((tool.transformInputSchema ?? ((schema) => schema))(
+                (await toJsonSchema(tool.parameters as never)) as JsonObject
+              )))
             : { additionalProperties: false, properties: {}, type: 'object' },
           name: tool.name,
           ...(outputSchemaOf(tool) && {
@@ -661,11 +737,12 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
         try {
           const value = await tool.execute(args, {
             ...extra,
-            client: {
-              version:
-                (envelope?.[CLIENT_INFO_META_KEY] as { name?: string; version?: string } | undefined) ??
-                server.getClientVersion(),
-            },
+            client: envelope?.[CLIENT_INFO_META_KEY]
+              ? {
+                  version: envelope[CLIENT_INFO_META_KEY] as { name?: string; version?: string },
+                  perRequest: true,
+                }
+              : { version: server.getClientVersion() },
             log: {
               debug: sendLog('debug'),
               error: sendLog('error'),
@@ -758,7 +835,7 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
     });
   }
 
-  #setUpResources(server: Server, session: Auth | undefined): void {
+  #setUpResources(server: Server, session: Auth | undefined, extensions: McpExtension<Auth>[]): void {
     const resources = new Map(this.#resources.map((resource) => [resource.uri, resource]));
     server.setRequestHandler('resources/list', async () => ({
       resources: [...resources.values()].map((resource) => ({
@@ -769,6 +846,13 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
       })),
     }));
     server.setRequestHandler('resources/read', async (request) => {
+      for (const extension of extensions) {
+        const contents = await extension.readResource?.(request.params.uri, session);
+        if (contents)
+          return {
+            contents: contents.map((entry) => ({ ...entry, uri: entry.uri ?? request.params.uri })),
+          } as never;
+      }
       const resource = resources.get(request.params.uri);
       if (!resource) {
         throw mcpError(
@@ -1094,6 +1178,13 @@ export class McpRuntime<Auth extends Record<string, unknown> | undefined> {
     });
     const sessionId = [req.headers['mcp-session-id']].flat()[0];
     if (modern && !(await isLegacyRequest(request.clone(), body ?? undefined, { maxRequestBodySize: maxBodySize }))) {
+      const mismatch = nameHeaderMismatch(this.#options.extensions ?? [], body, req.headers['mcp-name']);
+      if (mismatch) {
+        res
+          .writeHead(400, { 'Content-Type': 'application/json' })
+          .end(jsonRpcError(-32020, `Bad Request: the request headers and body disagree: ${mismatch}`, id ?? null));
+        return;
+      }
       try {
         const response = await modern.fetch(request, {
           ...(body === null ? {} : { parsedBody: body }),
