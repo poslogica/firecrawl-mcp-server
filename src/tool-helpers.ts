@@ -1,6 +1,6 @@
 import { UserError } from './mcp/runtime.js';
 import { z } from 'zod';
-import { searchSourceSchema, ALEXANDRIA_SOURCES_ALWAYS_ON } from './alexandria';
+import { searchSourceSchema, hasAlexandria, ALEXANDRIA_READ_TOOL, ALEXANDRIA_LIBRARY_TOOL, ALEXANDRIA_SOURCES_ALWAYS_ON, executeToolCall, type AlexandriaTools } from './alexandria';
 import { MCP_CONNECTION_GUIDE_URL } from './recovery.js';
 
 export function removeEmptyTopLevel<T extends Record<string, any>>(
@@ -88,6 +88,16 @@ export const searchToolBaseFields = {
   enterprise: z.array(z.enum(['default', 'anon', 'zdr'])).optional(),
 };
 
+/** The same fields where Alexandria has its own tools: the two descriptions that name the catalogue tool. */
+export const dedicatedSearchToolFields = {
+  ...searchToolBaseFields,
+  toolDetail: z.enum(['compact', 'summary', 'full']).optional().describe('Compact by default. Compact returns only provider, capability and description; full includes contracts. Read a selected tool\'s contract with ' + ALEXANDRIA_LIBRARY_TOOL + '.'),
+  query: z
+    .string()
+    .min(1)
+    .describe('Query for web and semantic tool discovery. Operators include quoted phrases, `-term`, `site:host`, `inurl:term`, `intitle:term`, and `related:host`; the set is non-exhaustive. Browse the whole library with ' + ALEXANDRIA_LIBRARY_TOOL + '.'),
+};
+
 // Both surfaces forbid specifying includeDomains and excludeDomains together.
 export function searchDomainsAreExclusive(args: {
   includeDomains?: string[];
@@ -114,7 +124,7 @@ export const SEARCH_CATEGORIES_CONFLICT_MESSAGE =
 // Alexandria execution requires authenticated team access.
 const EXCHANGE_KEY_REQUIRED_MESSAGE =
   'Alexandria requires an API key on a team with Alexandria access';
-const EXCHANGE_MAX_CALLS = 10;
+export const EXCHANGE_MAX_CALLS = 20;
 
 export const exchangeCallSchema = z.object({
   provider: z.string().min(1).describe('Provider slug, e.g. "fred".'),
@@ -154,7 +164,26 @@ type TermsRequiredAction = {
   url: string;
 };
 
-type ExchangeErrorContext = { tool: string; requestId?: string; providers?: string[] };
+type ExchangeErrorContext = {
+  tool: string;
+  requestId?: string;
+  providers?: string[];
+  /** The call may be sent again after a retryable refusal: a POST the API answers from its
+   *  record when its request id repeats, or an idempotent read. */
+  resend?: boolean;
+  /** The caller's whole time budget in milliseconds, when it has one; a resend stays inside it. */
+  budgetMs?: number;
+  /** Which tool a follow-up call is addressed to; the legacy names when unset. */
+  alexandriaTools?: AlexandriaTools;
+};
+
+function showTerms(context: ExchangeErrorContext, provider: string) {
+  return executeToolCall(
+    context.alexandriaTools ?? 'legacy',
+    { provider: 'firecrawl', capability: 'terms/show', options: { provider } },
+    true
+  );
+}
 
 export const DATA_SOURCES_SETTINGS_URL =
   'https://www.firecrawl.dev/app/settings?tab=data-sources';
@@ -209,19 +238,14 @@ function termsRequiredError(
   const retryIdentity = requestId ? ` and requestId ${requestId}` : '';
   const message = `Alexandria provider terms required. An organization admin must accept the ${action.terms} provider's terms (version ${action.version}) before this request can run.`;
   return new UserError(
-    `${message}\n\n1. Read the agreement with firecrawl_scrape using alexandria: {provider: "firecrawl", capability: "terms/show", options: {provider: "${action.terms}"}} and present it to the user. Send terms/show separately from provider execution. Terms are accepted in the Firecrawl dashboard, not through this connection: ask an organization admin to accept them at ${action.url}, or ${DATA_SOURCES_SETTINGS_URL} if that page is unavailable. Never infer acceptance from a data request.\n2. After the admin confirms, call ${context.tool} again with the identical payload${retryIdentity}. If the same terms error persists, stop and ask an organization admin to check access at ${DATA_SOURCES_SETTINGS_URL}.\n\nDo not retry until acceptance is confirmed.`,
+    `${message}\n\n1. Read the agreement with ${context.alexandriaTools === 'dedicated' ? `${ALEXANDRIA_READ_TOOL} using calls: [{provider: "firecrawl", capability: "terms/show", options: {provider: "${action.terms}"}}]` : `firecrawl_scrape using alexandria: {provider: "firecrawl", capability: "terms/show", options: {provider: "${action.terms}"}}`} and present it to the user. Send terms/show separately from provider execution. Terms are accepted in the Firecrawl dashboard, not through this connection: ask an organization admin to accept them at ${action.url}, or ${DATA_SOURCES_SETTINGS_URL} if that page is unavailable. Never infer acceptance from a data request.\n2. After the admin confirms, call ${context.tool} again with the identical payload${retryIdentity}. If the same terms error persists, stop and ask an organization admin to check access at ${DATA_SOURCES_SETTINGS_URL}.\n\nDo not retry until acceptance is confirmed.`,
     {
       code: TERMS_REQUIRED_CODE,
       status: 403,
       message,
       ...(requestId ? { requestId } : {}),
       requiresAction: action,
-      nextTool: {
-        name: 'firecrawl_scrape',
-        arguments: {
-          alexandria: [{ provider: 'firecrawl', capability: 'terms/show', options: { provider: action.terms } }],
-        },
-      },
+      nextTool: showTerms(context, action.terms),
       next_actions: [
         {
           kind: 'human_action_required',
@@ -266,64 +290,218 @@ export async function relayTermsRequired<T>(
   }
 }
 
+/** The API's 400 text names the argument to fix, so it reaches the agent as written. */
+export function relayBadRequest(error: unknown): never {
+  const response = (
+    error as
+      | { response?: { status?: number; data?: { error?: unknown } } }
+      | undefined
+  )?.response;
+  const message = response?.data?.error;
+  if (response?.status !== 400 || typeof message !== 'string') {
+    throw error;
+  }
+  throw new UserError(message, { status: 400, error: message });
+}
+
 // Exchange errors arrive as {success:false, error, code?, chargeId?} with the
 // upstream status (403 without the team flag, 402/409 once billing lands, 5xx
 // when the Exchange is unreachable). Relay the message, code, and any chargeId
 // so the agent can act on them; a 401 is left to the credential recovery path.
+const PRECHECK_RETRY_DELAY_MS = 300;
+const PRECHECK_RETRY_JITTER_MS = 200;
+/** The least a resend can be given: the API's minimum timeout plus the client's margin above it. */
+const MIN_RESEND_BUDGET_MS = 6000;
+
+/** Whether the API refused before any provider ran and said a resend may clear it. */
+function retryableRefusal(error: unknown): boolean {
+  const response = (error as { response?: { status?: number; data?: unknown } } | null)?.response;
+  return response?.status === 503 && (response.data as { retryable?: unknown } | undefined)?.retryable === true;
+}
+
+/**
+ * Runs an Exchange request and relays its refusal. A retryable refusal is sent once more when the
+ * context allows a resend, after a short jittered delay, and only inside the caller's time budget
+ * when it has one; the second attempt is told how much of that budget is left.
+ */
 export async function relayExchangeError(
-  run: () => Promise<any>,
+  run: (attempt?: { remainingMs: number }) => Promise<any>,
   context: ExchangeErrorContext
 ): Promise<any> {
+  const startedAt = Date.now();
   try {
     return await run();
   } catch (error) {
-    throwIfTermsRequired(error, context);
-    const response = (
-      error as { response?: { status?: number; data?: unknown } } | null
-    )?.response;
-    if (!response || response.status === 401) throw error;
-    const data = response.data as
-      { error?: unknown; code?: unknown; chargeId?: unknown } | undefined;
-    const message =
-      typeof data?.error === 'string'
-        ? data.error
-        : `Firecrawl request failed (HTTP ${response.status})`;
-    const disabledProvider = response.status === 403
-      ? context.providers?.find(provider => message === `Access to ${provider} is disabled for this organization.`)
-      : undefined;
-    if (disabledProvider) {
-      throw new UserError(
-        `${message} Read the provider terms and status using nextTool and present them to the user. Never infer acceptance from a data request. Terms are accepted in the Firecrawl dashboard, not through this connection; acceptance may not restore disabled access, and an organization admin can review access at ${DATA_SOURCES_SETTINGS_URL}. Retry the original request only after access is restored.`,
-        {
-          code: typeof data?.code === 'string' ? data.code : 'exchange_error',
-          status: 403,
-          message,
-          nextTool: {
-            name: 'firecrawl_scrape',
-            arguments: {
-              alexandria: [{ provider: 'firecrawl', capability: 'terms/show', options: { provider: disabledProvider } }],
-            },
-          },
-        }
-      );
+    if (!context.resend || !retryableRefusal(error)) throw relayed(error, context);
+    const delay = PRECHECK_RETRY_DELAY_MS + Math.floor(Math.random() * PRECHECK_RETRY_JITTER_MS);
+    // The budget left is measured again after the delay, since a timer can fire late.
+    const remaining = () =>
+      context.budgetMs === undefined ? undefined : context.budgetMs - (Date.now() - startedAt);
+    const before = remaining();
+    if (before !== undefined && before - delay < MIN_RESEND_BUDGET_MS) throw relayed(error, context);
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    const remainingMs = remaining();
+    if (remainingMs !== undefined && remainingMs < MIN_RESEND_BUDGET_MS) throw relayed(error, context);
+    try {
+      return await run(remainingMs === undefined ? undefined : { remainingMs });
+    } catch (error) {
+      throw relayed(error, context);
     }
-    throw new UserError(message, {
-      code: typeof data?.code === 'string' ? data.code : 'exchange_error',
-      status: response.status,
-      message,
-      ...(typeof data?.chargeId === 'string'
-        ? { chargeId: data.chargeId }
-        : {}),
-    });
   }
 }
 
-/** Retries without Alexandria, on fallbackSources, when tools the caller did not ask for are refused. */
+/** The error to throw for a failed Exchange request: the relayed refusal, or the error itself. */
+function relayed(error: unknown, context: ExchangeErrorContext): unknown {
+  throwIfTermsRequired(error, context);
+  const response = (
+    error as { response?: { status?: number; data?: unknown } } | null
+  )?.response;
+  if (!response || response.status === 401) return error;
+  const data = response.data as
+    { error?: unknown; code?: unknown; chargeId?: unknown; retryable?: unknown; retryAfterSeconds?: unknown } | undefined;
+  const message =
+    typeof data?.error === 'string'
+      ? data.error
+      : `Firecrawl request failed (HTTP ${response.status})`;
+  const disabledProvider = response.status === 403
+    ? context.providers?.find(provider => message === `Access to ${provider} is disabled for this organization.`)
+    : undefined;
+  if (disabledProvider) {
+    return new UserError(
+      `${message} Read the provider terms and status using nextTool and present them to the user. Never infer acceptance from a data request. Terms are accepted in the Firecrawl dashboard, not through this connection; acceptance may not restore disabled access, and an organization admin can review access at ${DATA_SOURCES_SETTINGS_URL}. Retry the original request only after access is restored.`,
+      {
+        code: typeof data?.code === 'string' ? data.code : 'exchange_error',
+        status: 403,
+        message,
+        nextTool: showTerms(context, disabledProvider),
+      }
+    );
+  }
+  const code = typeof data?.code === 'string' ? data.code : undefined;
+  const retryAfterSeconds =
+    typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0 ? data.retryAfterSeconds : undefined;
+  return new UserError(message, {
+    code: code ?? 'exchange_error',
+    status: response.status,
+    message,
+    ...(code !== undefined
+      ? { error: { code, status: response.status, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) } }
+      : {}),
+    ...(typeof data?.chargeId === 'string'
+      ? { chargeId: data.chargeId }
+      : {}),
+    ...(data?.retryable === true ? { retryable: true } : {}),
+  });
+}
+
+/**
+ * Whether an API base URL is the Firecrawl cloud: unset, or a host under
+ * firecrawl.dev. Any other URL may be a self-hosted firecrawl/firecrawl API,
+ * or a local API such as Firecrawl Local that passes search on to the cloud.
+ */
+export function isFirecrawlCloudApiUrl(apiUrl: string | undefined): boolean {
+  const value = apiUrl?.trim();
+  if (!value) return true;
+  let host: string;
+  try {
+    host = new URL(value).hostname.toLowerCase().replace(/\.$/, '');
+  } catch {
+    return false;
+  }
+  return host === 'firecrawl.dev' || host.endsWith('.firecrawl.dev');
+}
+
+/**
+ * /v2/search fields only the Firecrawl cloud accepts. A self-hosted
+ * firecrawl/firecrawl API validates the body with a strict schema that has none
+ * of them, and its `sources` take only web, images and news, so it answers 400
+ * to these and to an alexandria source.
+ */
+export const CLOUD_ONLY_SEARCH_FIELDS = ['toolDetail', 'domainTools', 'enrichment'] as const;
+
+/**
+ * One server's view of its API's answer to the cloud-only search fields.
+ * `selfHostedApi` says the API may refuse them; once it has, `refused` stays
+ * set and later searches leave them out from the start.
+ */
+export type CloudSearchFieldsState = { selfHostedApi: boolean; refused: boolean };
+
+/**
+ * Whether a /v2/search error is a self-hosted API refusing the cloud-only
+ * fields, or the alexandria source this server added (present in `body` but
+ * not in the caller's `requestedSources`). Reads the API's validation
+ * `details`: the API's top-level `error` is only "Invalid request body".
+ */
+export function refusesCloudOnlySearchFields(
+  error: unknown,
+  body: Record<string, unknown>,
+  requestedSources: unknown[]
+): boolean {
+  const response = (error as { response?: { status?: unknown; data?: any } } | null)?.response;
+  const details = response?.data?.details;
+  if (response?.status !== 400 || !Array.isArray(details)) return false;
+  const sources = Array.isArray(body.sources) ? body.sources : [];
+  const addedAlexandria = hasAlexandria(sources) && !hasAlexandria(requestedSources);
+  const cloudOnly: readonly unknown[] = CLOUD_ONLY_SEARCH_FIELDS;
+  return details.some((detail: any) => {
+    if (detail?.code === 'unrecognized_keys') {
+      return Array.isArray(detail.keys) && detail.keys.some((key: unknown) => cloudOnly.includes(key));
+    }
+    if (!addedAlexandria || !Array.isArray(detail?.path) || detail.path[0] !== 'sources') return false;
+    // The refused entry's index is on the detail itself, or, for a union of
+    // source shapes, on the nested errors. Without one, the only source this
+    // server can have sent that the API does not know is the one it added.
+    const indexes = [
+      detail.path[1],
+      ...(Array.isArray(detail.errors) ? detail.errors.flat() : []).map((nested: any) => nested?.path?.[0]),
+    ].filter((index): index is number => Number.isInteger(index));
+    return indexes.length === 0 || indexes.some((index) => hasAlexandria([sources[index]]));
+  });
+}
+
+/** The search body without the cloud-only fields, on the caller's own sources. */
+export function withoutCloudOnlySearchFields(
+  body: Record<string, unknown>,
+  requestedSources: unknown[]
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...body, sources: requestedSources };
+  for (const field of CLOUD_ONLY_SEARCH_FIELDS) delete out[field];
+  return out;
+}
+
+/**
+ * Posts a search. Retries without Alexandria, on fallbackSources, when tools
+ * the caller did not ask for are refused. With `cloudFields` for an API that
+ * may be self-hosted, a 400 refusing the cloud-only fields is retried without
+ * them, and they are left out of later searches. The Firecrawl cloud never
+ * takes that path.
+ */
 export async function postSearchWithFallback(
   client: any,
   body: Record<string, unknown>,
   implicitTools: boolean,
-  fallbackSources: unknown[] = ['web']
+  fallbackSources: unknown[] = ['web'],
+  cloudFields?: CloudSearchFieldsState
+): Promise<any> {
+  const selfHosted = cloudFields?.selfHostedApi === true;
+  const withoutCloudFields = () =>
+    client.http.post('/v2/search', withoutCloudOnlySearchFields(body, fallbackSources));
+  if (selfHosted && cloudFields?.refused) return withoutCloudFields();
+  try {
+    return await postSearchWithDiscoveryFallback(client, body, implicitTools, fallbackSources);
+  } catch (error) {
+    if (!selfHosted || !refusesCloudOnlySearchFields(error, body, fallbackSources)) throw error;
+    cloudFields!.refused = true;
+    return withoutCloudFields();
+  }
+}
+
+/** Retries without Alexandria, on fallbackSources, when tools the caller did not ask for are refused. */
+async function postSearchWithDiscoveryFallback(
+  client: any,
+  body: Record<string, unknown>,
+  implicitTools: boolean,
+  fallbackSources: unknown[]
 ): Promise<any> {
   try {
     return await client.http.post('/v2/search', body);

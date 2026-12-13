@@ -1,8 +1,11 @@
+import { z } from 'zod';
+
 /**
  * Normalizes argument shapes agents commonly send before schema validation,
  * in place: an optional field sent as null is dropped, a numeric string in a
  * number field becomes a number, and a format or parser object the API accepts
- * ({type: 'markdown'}, {type: 'json', schema}) becomes the tool's own form.
+ * ({type: 'markdown'}, {type: 'json', schema}) becomes the tool's own form,
+ * and an `httpUrl()` field sent without a scheme gets `https://`.
  * Validation still runs afterwards, so bounds and enums are unchanged.
  */
 
@@ -22,6 +25,29 @@ const WRAPPER_TYPES = new Set([
 ]);
 
 const NUMERIC_STRING = /^-?\d+(?:\.\d+)?$/;
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+const HTTP_SCHEME = /^(https?:)\/*/i;
+const HTTP_URL_FIELDS = new WeakSet<object>();
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A page URL field advertised as a plain string, so clients that strip
+ * schemes from full URLs can send `example.com/page`. Do not wrap it in
+ * `.describe()`: the normalizer recognizes this exact instance.
+ */
+export function httpUrl() {
+  const schema = z.string().trim().refine(isHttpUrl, 'Invalid URL');
+  HTTP_URL_FIELDS.add(schema);
+  return schema;
+}
 
 // Option-bearing objects keyed by the list they appear in, mapped to the
 // sibling field this server carries those options in.
@@ -96,7 +122,14 @@ function normalizeObject(
 }
 
 function normalizeValue(schema: Schema, value: unknown): unknown {
-  const def = unwrap(schema)?._zod?.def;
+  const inner = unwrap(schema);
+  if (inner && HTTP_URL_FIELDS.has(inner) && typeof value === 'string') {
+    const url = value.trim();
+    if (HTTP_SCHEME.test(url)) return url.replace(HTTP_SCHEME, '$1//');
+    if (!url || URL_SCHEME.test(url) || /^\/(?!\/)/.test(url)) return value;
+    return `https://${url.replace(/^\/\//, '')}`;
+  }
+  const def = inner?._zod?.def;
   if (!def) return value;
   if (
     def.type === 'number' &&
@@ -112,6 +145,20 @@ function normalizeValue(schema: Schema, value: unknown): unknown {
     normalizeObject(def.shape, value);
   }
   return value;
+}
+
+// Microsoft 365 Copilot Chat replaces the host of every URL that has a scheme
+// with this placeholder before calling a tool; URLs without a scheme arrive intact.
+const REDACTED_HOST = '<scrubbed-url-domain>';
+
+export const REDACTED_URL_MESSAGE =
+  `The client replaced the website's domain in this URL with ${REDACTED_HOST} before sending it, so Firecrawl cannot tell which site to use. Call the tool again with the same URL written without "https://" (for example www.example.com/page); Firecrawl reads it as an https URL.`;
+
+/** True when any string in the arguments carries a URL host the client redacted. */
+export function hasRedactedUrlHost(args: unknown): boolean {
+  if (typeof args === 'string') return args.includes(REDACTED_HOST);
+  if (Array.isArray(args)) return args.some(hasRedactedUrlHost);
+  return isPlainObject(args) && Object.values(args).some(hasRedactedUrlHost);
 }
 
 /** Normalizes a tool call's arguments in place against its zod object schema. */

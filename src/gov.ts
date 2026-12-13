@@ -6,8 +6,10 @@
  */
 
 import { z } from 'zod';
-import { type ContentResult, type McpRuntime, UserError } from './mcp/runtime.js';
+import { type ContentResult, type McpRuntime } from './mcp/runtime.js';
+import { CoreHttpError } from './core-http-error';
 import { originHeaders, requestOrigin } from './origin';
+import { relayBadRequest } from './tool-helpers';
 import { govSearchOutputSchema, withStructured } from './tool-output';
 
 interface SessionData {
@@ -107,6 +109,113 @@ interface GovHit {
   position?: number;
 }
 
+/** A `gov` result: a hit plus the index's labels, each absent when unknown. */
+interface LabeledGovHit extends GovHit {
+  jurisdiction?: string;
+  court?: string;
+  courtType?: string;
+  cites?: string[];
+  citedAs?: string[];
+  lang?: string;
+  updatedAt?: number;
+}
+
+type RefusalResponse = {
+  status?: number;
+  data?: { error?: unknown; code?: unknown } | string;
+  headers?: Record<string, unknown> & { get?: (name: string) => unknown };
+};
+
+/** The seconds a Retry-After header asks for, given as seconds or as an HTTP date. */
+function retryAfterHeader(
+  headers: RefusalResponse['headers']
+): number | undefined {
+  const raw = headers?.get?.('retry-after') ?? headers?.['retry-after'];
+  const value =
+    typeof raw === 'string'
+      ? raw.trim()
+      : typeof raw === 'number'
+        ? String(raw)
+        : '';
+  if (/^\d+$/.test(value)) return Number(value) > 0 ? Number(value) : undefined;
+  const at = Date.parse(value);
+  return Number.isNaN(at)
+    ? undefined
+    : Math.max(1, Math.ceil((at - Date.now()) / 1000));
+}
+
+/**
+ * Relays an API refusal other than a 400 or 401 with the API's own message and
+ * code, the wait a Retry-After header asks for, and what the agent should do
+ * next. A 400 keeps relayBadRequest's text; a 401 and an error without an HTTP
+ * answer are rethrown unchanged.
+ */
+function relayRefusal(error: unknown): never {
+  const response = (error as { response?: RefusalResponse } | undefined)
+    ?.response;
+  const status = response?.status;
+  if (
+    typeof status !== 'number' ||
+    status < 400 ||
+    status === 400 ||
+    status === 401
+  ) {
+    relayBadRequest(error);
+  }
+  const data =
+    typeof response?.data === 'object' && response.data !== null
+      ? response.data
+      : {};
+  const apiMessage =
+    typeof data.error === 'string' && data.error.trim()
+      ? data.error.trim()
+      : undefined;
+  const code = typeof data.code === 'string' ? data.code : undefined;
+  const retryAfter = retryAfterHeader(response?.headers);
+  const parts = [
+    apiMessage ??
+      (status === 504
+        ? 'The Government Index search timed out upstream.'
+        : 'The Firecrawl API could not complete this Government Index search.'),
+    `(HTTP ${status}${code ? `, ${code}` : ''})`,
+  ];
+  if (retryAfter !== undefined)
+    parts.push(`Retry after ${retryAfter} seconds.`);
+  if (status === 429) {
+    parts.push(
+      retryAfter !== undefined
+        ? 'Do not call firecrawl_gov_search again before then: calls in the meantime are refused the same way.'
+        : 'Do not keep calling firecrawl_gov_search: calls are refused the same way until the limit resets.',
+      'Continue with other sources, or tell the user the limit was reached.'
+    );
+  } else if (status === 504) {
+    parts.push(
+      'One later retry of the same search is reasonable; if it times out again, continue with other sources.'
+    );
+  }
+  throw new CoreHttpError(parts.join(' '), status, code);
+}
+
+/** Whether the API refused `sources` as an unknown parameter, as an API released before it does. */
+function refusesSources(error: unknown): boolean {
+  const response = (
+    error as
+      | { response?: { status?: number; data?: { details?: unknown } } }
+      | undefined
+  )?.response;
+  const details = response?.data?.details;
+  return (
+    response?.status === 400 &&
+    Array.isArray(details) &&
+    details.some(
+      (detail: { code?: unknown; keys?: unknown }) =>
+        detail?.code === 'unrecognized_keys' &&
+        Array.isArray(detail.keys) &&
+        detail.keys.includes('sources')
+    )
+  );
+}
+
 /** Render hits as `## <position>. <title>` / url / description blocks. */
 function fmtGov(results?: GovHit[]): string {
   if (!results || results.length === 0) return '(no results)';
@@ -151,26 +260,19 @@ Returns ranked results with a position, title, URL, and matched snippet. Results
         if (value != null) params.append(key, String(value));
       }
       const client = getClient(session) as ClientLike;
-      const res = await client.http
-        .get<{
-          data?: { web?: GovHit[] };
-        }>(
-          `${BASE}?${params.toString()}`,
-          originHeaders(requestOrigin(mcpClient, session))
-        )
+      const headers = originHeaders(requestOrigin(mcpClient, session));
+      const search = (qs: string) =>
+        client.http.get<{
+          data?: { gov?: LabeledGovHit[]; web?: GovHit[] };
+        }>(`${BASE}?${qs}`, headers);
+      const res = await search(`${params.toString()}&sources=gov`)
         .catch((error: unknown) => {
-          const response = (
-            error as
-              | { response?: { status?: number; data?: { error?: unknown } } }
-              | undefined
-          )?.response;
-          const message = response?.data?.error;
-          if (response?.status !== 400 || typeof message !== 'string') {
-            throw error;
-          }
-          throw new UserError(message, { status: 400, error: message });
-        });
-      const results = res.data?.data?.web ?? [];
+          if (!refusesSources(error)) throw error;
+          return search(params.toString());
+        })
+        .catch(relayRefusal);
+      // An API without `sources` answers in `web`.
+      const results = res.data?.data?.gov ?? res.data?.data?.web ?? [];
       return withStructured(fmtGov(results), { results });
     },
   });
