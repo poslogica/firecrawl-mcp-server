@@ -75,6 +75,12 @@ const CLOUD_ONLY_PATHS: Array<{
     feature: 'the hosted extract service',
     local: 'Use firecrawl_scrape once per known URL.',
   },
+  {
+    match: /^\/exchange\//,
+    feature: 'the hosted tool-discovery exchange',
+    local:
+      'Call firecrawl_search or firecrawl_scrape directly; discovery is a cloud index this instance does not serve.',
+  },
 ];
 
 const ALEXANDRIA: { feature: string; local: string } = {
@@ -84,7 +90,9 @@ const ALEXANDRIA: { feature: string; local: string } = {
 };
 
 const NOT_A_ROUTE_RE =
-  /^[A-Z]+\s+(\/v2\/[^\s]+)\s+is not a Firecrawl API endpoint/;
+  // Any path, not only /v2: a hidden tool such as firecrawl_find_tools calls
+  // /exchange/discover, whose 404 the old /v2-anchored pattern never matched.
+  /^[A-Z]+\s+(\/\S+)\s+is not a Firecrawl API endpoint/;
 
 /** What a refused request carries, in the shapes the three request paths produce. */
 export interface RefusalDetails {

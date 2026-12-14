@@ -11,6 +11,7 @@ import {
   UserError,
 } from './mcp/runtime.js';
 import { originHeaders, requestOrigin } from './origin';
+import { requestTimeoutSignal } from './http-timeout.js';
 import {
   jobCreateOutputSchema,
   jobExportOutputSchema,
@@ -224,6 +225,7 @@ async function jobsRequest(
 
   const response = await fetch(url, {
     method: init.method ?? 'GET',
+    signal: requestTimeoutSignal(),
     headers,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });

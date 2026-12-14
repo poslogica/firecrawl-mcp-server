@@ -10,6 +10,7 @@ import {
 import FirecrawlApp from 'firecrawl';
 import type { Hono } from 'hono';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/server/validators/ajv';
+import { requestTimeoutSignal } from './http-timeout.js';
 import type { JsonSchemaType, JsonSchemaValidator } from '@modelcontextprotocol/server';
 import {
   type ContentResult,
@@ -1002,10 +1003,61 @@ export function createFirecrawlMcpServer(
     }
     const isErrorResult = (value: unknown): value is ContentResult =>
       typeof value === 'object' && value !== null && 'content' in value && (value as ContentResult).isError === true;
+
+    /**
+     * Model-facing bytes are capped: one 117 KB page (or a crawl of several)
+     * otherwise consumes the caller's context. Only text blocks are trimmed;
+     * structuredContent and image references are left intact so a caller that
+     * branches on the canonical data still can. FIRECRAWL_MCP_MAX_RESULT_BYTES=0
+     * disables the cap.
+     */
+    function resultCapBytes(): number {
+      // Off unless configured: the search path already publishes a documented
+      // byte budget, and every other client is promised its result verbatim
+      // (tests/mcp-search-byte-budget.test.mjs). A deployment that wants the
+      // guard sets the variable — the DSH profile sets 200000.
+      const raw = Number(process.env.FIRECRAWL_MCP_MAX_RESULT_BYTES ?? 0);
+      return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    }
+
+    function capResult<T>(value: T): T {
+      const cap = resultCapBytes();
+      if (!cap || typeof value !== 'object' || value === null) return value;
+      const result = value as unknown as ContentResult;
+      if (!Array.isArray(result.content)) return value;
+      const textBytes = (block: unknown): number =>
+        (block as { type?: string; text?: unknown })?.type === 'text'
+          ? Buffer.byteLength(String((block as { text?: unknown }).text ?? ''), 'utf8')
+          : 0;
+      const total = result.content.reduce((sum, block) => sum + textBytes(block), 0);
+      if (total <= cap) return value;
+
+      let remaining = cap;
+      const content = result.content.map((block) => {
+        const size = textBytes(block);
+        if (size === 0) return block;
+        const text = String((block as { text?: unknown }).text ?? '');
+        if (remaining <= 0) return { type: 'text' as const, text: '' };
+        if (size <= remaining) {
+          remaining -= size;
+          return block;
+        }
+        const kept = Buffer.from(text, 'utf8').subarray(0, remaining).toString('utf8');
+        remaining = 0;
+        return { ...(block as unknown as object), text: kept };
+      });
+      content.push({
+        type: 'text' as const,
+        text:
+          `\n[result truncated: ${total} bytes exceeded the ${cap}-byte cap; ` +
+          'structuredContent is unchanged. Set FIRECRAWL_MCP_MAX_RESULT_BYTES to adjust]',
+      });
+      return { ...(result as unknown as object), content } as unknown as T;
+    }
     async function delivered<T>(run: () => T | Promise<T>): Promise<T | ContentResult> {
       try {
         const result = await run();
-        return isErrorResult(result) ? deliverError(result) : result;
+        return isErrorResult(result) ? deliverError(result) : capResult(result);
       } catch (error) {
         if (error instanceof RuntimeUserError) {
           return deliverError({
@@ -1697,6 +1749,7 @@ export function createFirecrawlMcpServer(
   ): Promise<any> {
     const response = await fetch(`${resolveApiBaseUrl()}${pathName}`, {
       method: 'POST',
+      signal: requestTimeoutSignal(),
       headers: {
         'Content-Type': 'application/json',
         ...extraHeaders,
@@ -2780,6 +2833,7 @@ Returns result groups in \`data\` and an operation \`id\`.
     };
     const response = await fetch(`${resolveApiBaseUrl()}${path}`, {
       method: 'POST',
+      signal: requestTimeoutSignal(),
       headers,
       body: JSON.stringify(withIntegration(path, body, config.integration)),
     });
@@ -3089,6 +3143,7 @@ Mark useful returned results in \`valuableResults\` as \`{"source", "position"}\
         log.info('Submitting search feedback', { searchId, rating });
         const response = await fetch(endpoint, {
           method: 'POST',
+          signal: requestTimeoutSignal(),
           headers,
           body: JSON.stringify(
             withIntegration(
@@ -3356,6 +3411,7 @@ Returns submission status, feedback ID, and accounting fields.
         log.info('Submitting endpoint feedback', { endpoint, jobId, rating });
         const response = await fetch(`${apiBase}/v2/feedback`, {
           method: 'POST',
+          signal: requestTimeoutSignal(),
           headers,
           body: JSON.stringify(withIntegration('/v2/feedback', body, config.integration)),
         });
@@ -4067,6 +4123,7 @@ Set \`redactPII\` to request redaction of personally identifiable information in
 
       const response = await fetch(endpoint, {
         method: 'POST',
+        signal: requestTimeoutSignal(),
         headers,
         body: form,
       });
