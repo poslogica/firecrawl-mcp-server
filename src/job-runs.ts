@@ -19,6 +19,7 @@ import {
   structuredText,
 } from './tool-output';
 import { CoreHttpError } from './core-http-error.js';
+import { selfHostedRefusalFor } from './self-hosted.js';
 
 interface SessionData {
   firecrawlApiKey?: string;
@@ -236,6 +237,16 @@ async function jobsRequest(
   }
 
   if (!response.ok) {
+    const refusal = selfHostedRefusalFor(
+      {
+        status: response.status,
+        code: parsed?.code,
+        errorText: parsed?.error,
+        details: parsed?.details,
+      },
+      api.apiUrl
+    );
+    if (refusal) throw refusal;
     const message =
       (typeof parsed?.error === 'string' && parsed.error) ||
       `Jobs API request failed with status ${response.status}: ${text}`;

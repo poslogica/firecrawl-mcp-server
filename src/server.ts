@@ -85,6 +85,9 @@ import {
 } from './alexandria';
 import { alexandriaOutput } from './alexandria-output';
 import { FeedbackTokenRegistry, FeedbackTokenStore, withFeedbackRefs } from './alexandria-feedback-tokens.js';
+import {
+  translateSelfHostedRefusals,
+} from './self-hosted';
 import { registerDeveloperTools } from './developer';
 import { registerGovTools } from './gov';
 import { registerEnrichTools } from './enrich';
@@ -1051,6 +1054,10 @@ export function createFirecrawlMcpServer(
     }
   }
 
+  // A configured API that is not the Firecrawl cloud is a self-hosted
+  // firecrawl/firecrawl instance; its surface is smaller than the cloud's.
+  const selfHostedDeployment =
+    Boolean(config.apiUrl) && !isFirecrawlCloudApiUrl(config.apiUrl);
   const builtInTools = new Map<string, RegisteredTool>();
   const servedTools = new Map<string, RegisteredTool>();
   const addTool = server.addTool.bind(server);
@@ -1075,6 +1082,9 @@ export function createFirecrawlMcpServer(
     }
 
     const client = new FirecrawlApp(clientConfig);
+    if (selfHostedDeployment) {
+      translateSelfHostedRefusals(client, String(config.apiUrl));
+    }
     if (config.integration) {
       (client as any).http?.instance?.interceptors?.request?.use((request: any) => {
         const isPost = String(request.method ?? '').toLowerCase() === 'post';
@@ -2121,12 +2131,11 @@ With \`alexandria\` in place of \`url\`, the tool runs catalogued provider capab
         );
       const withoutMaxAge: Record<string, unknown> = { ...cleaned };
       delete withoutMaxAge.maxAge;
-      const selfHostedFile = file && selfHostedApi;
       let res;
       try {
-        res = await scrape(selfHostedFile && apiRefusesMaxAge ? withoutMaxAge : cleaned);
+        res = await scrape(selfHostedApi && apiRefusesMaxAge ? withoutMaxAge : cleaned);
       } catch (error) {
-        if (!selfHostedFile || apiRefusesMaxAge || !refusesMaxAge(error)) throw error;
+        if (!selfHostedApi || apiRefusesMaxAge || !refusesMaxAge(error)) throw error;
         apiRefusesMaxAge = true;
         res = await scrape(withoutMaxAge);
       }

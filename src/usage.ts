@@ -51,6 +51,18 @@ interface HistoricalCreditUsageResponse {
   error?: string;
 }
 
+// A self-hosted firecrawl/firecrawl API is unmetered and serves no
+// /v2/team route. Its refusal is reported as general usage rather than an error.
+const SELF_HOSTED_UNMETERED_NOTICE =
+  'This Firecrawl API is self-hosted and unmetered: there is no credit balance, plan or billing period to report. Usage is limited only by the instance and its upstream providers.';
+
+function selfHostedUnmetered(error: unknown): ContentResult | undefined {
+  const extras = (error as { extras?: { code?: unknown } } | undefined)?.extras;
+  return extras?.code === 'self_hosted_unsupported'
+    ? structuredText({ success: true, notice: SELF_HOSTED_UNMETERED_NOTICE })
+    : undefined;
+}
+
 function assertSuccessful(
   status: number,
   response: { success?: boolean; error?: string },
@@ -150,10 +162,17 @@ This tool cannot attribute credits to individual jobs, URLs, or MCP clients. Eac
         if (byEndpoint) params.set('byEndpoint', 'true');
         if (requestedBin) params.set('bin', requestedBin);
         const query = params.toString();
-        const response = await client.http.get<HistoricalCreditUsageResponse>(
-          `/v2/team/credit-usage/historical${query ? `?${query}` : ''}`,
-          headers
-        );
+        let response: { data: HistoricalCreditUsageResponse; status: number };
+        try {
+          response = await client.http.get<HistoricalCreditUsageResponse>(
+            `/v2/team/credit-usage/historical${query ? `?${query}` : ''}`,
+            headers
+          );
+        } catch (error) {
+          const unmetered = selfHostedUnmetered(error);
+          if (unmetered) return unmetered;
+          throw error;
+        }
         assertSuccessful(
           response.status,
           response.data,
@@ -175,10 +194,17 @@ This tool cannot attribute credits to individual jobs, URLs, or MCP clients. Eac
         });
       }
 
-      const response = await client.http.get<CreditUsageResponse>(
-        '/v2/team/credit-usage',
-        headers
-      );
+      let response: { data: CreditUsageResponse; status: number };
+      try {
+        response = await client.http.get<CreditUsageResponse>(
+          '/v2/team/credit-usage',
+          headers
+        );
+      } catch (error) {
+        const unmetered = selfHostedUnmetered(error);
+        if (unmetered) return unmetered;
+        throw error;
+      }
       assertSuccessful(response.status, response.data, 'get credit usage');
       const data = response.data.data ?? response.data;
       return structuredText({
