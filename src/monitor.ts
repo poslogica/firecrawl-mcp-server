@@ -22,6 +22,7 @@ import {
   structuredText,
 } from './tool-output';
 import { CoreHttpError } from './core-http-error.js';
+import { selfHostedRefusalFor } from './self-hosted.js';
 
 interface SessionData {
   firecrawlApiKey?: string;
@@ -91,6 +92,16 @@ async function monitorRequest(
   const payload = (await response.json().catch(() => ({}))) as any;
 
   if (!response.ok || payload?.success === false) {
+    const refusal = selfHostedRefusalFor(
+      {
+        status: response.status,
+        code: payload?.code,
+        errorText: payload?.error,
+        details: payload?.details,
+      },
+      api.apiUrl
+    );
+    if (refusal) throw refusal;
     const message =
       payload?.error ||
       `HTTP ${response.status}: ${response.statusText || 'Request failed'}`;
