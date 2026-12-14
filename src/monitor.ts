@@ -12,6 +12,7 @@
 import { z } from 'zod';
 import { type ContentResult, type McpRuntime, UserError } from './mcp/runtime.js';
 import { originHeaders, requestOrigin } from './origin';
+import { requestTimeoutSignal } from './http-timeout.js';
 import {
   monitorCheckOutputSchema,
   monitorChecksOutputSchema,
@@ -85,6 +86,7 @@ async function monitorRequest(
 
   const response = await fetch(url, {
     method: init.method ?? 'GET',
+    signal: requestTimeoutSignal(),
     headers,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
